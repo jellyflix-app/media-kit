@@ -4,8 +4,8 @@ homepage: https://github.com/media-kit/media-kit
 repository: https://github.com/media-kit/media-kit
 version: 2.0.1
 environment:
-  sdk: ^3.6.0
-  flutter: ">=3.27.4"
+  sdk: ^3.13.0
+  flutter: ">=3.47.0"
 resolution: workspace
 
 topics:
@@ -20,6 +20,9 @@ dependencies:
     sdk: flutter
 
   media_kit: ^1.2.6
+
+  cupertino_ui: ^1.1.7
+  material_ui: ^1.12.0
 
   plugin_platform_interface: ^2.1.8
   synchronized: ^3.3.0
