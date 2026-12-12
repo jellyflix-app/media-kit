@@ -1,8 +1,8 @@
+# Disabled in this fork: upstream CI is not run here. Trigger manually if needed.
 name: GitHub Actions
 
-on:
-  - push
-  - pull_request
+on: # [push, pull_request]
+  workflow_dispatch:
 
 jobs:
   media_kit-tests-windows:
