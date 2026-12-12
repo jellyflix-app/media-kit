@@ -17,6 +17,7 @@ workspace:
   - media_kit
   - media_kit_test
   - media_kit_video
+  - media_kit_video/example
   - video_player_media_kit
   - video_player_media_kit/example
 
