@@ -1,0 +1,133 @@
+name: Update Windows libmpv
+
+# Checks shinchiro/mpv-winbuild-cmake for a newer libmpv build. When the mpv
+# version (git hash) changed, or the current build is not mirrored yet, it:
+#   1. mirrors both archives into a release of THIS repository
+#      (shinchiro only keeps ~30 releases, so old URLs disappear after a few
+#      weeks; our own release keeps every pinned commit buildable), and
+#   2. commits the new file name, URL and MD5 to CMakeLists.txt on main.
+#
+# Nightly runs where mpv did not change produce no commit.
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update_dll:
+    runs-on: ubuntu-latest
+    env:
+      CMAKELISTS: libs/windows/media_kit_libs_windows_video/windows/CMakeLists.txt
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Get latest upstream release
+        id: release
+        run: |
+          set -euo pipefail
+          assets=$(gh api repos/shinchiro/mpv-winbuild-cmake/releases/latest --jq '.assets[].browser_download_url')
+          x86_64_url=$(grep -E 'mpv-dev-x86_64-2[^/]*\.7z$' <<< "$assets" | head -n1 || true)
+          aarch64_url=$(grep -E 'mpv-dev-aarch64-2[^/]*\.7z$' <<< "$assets" | head -n1 || true)
+          if [ -z "$x86_64_url" ] || [ -z "$aarch64_url" ]; then
+            echo "::error::x86_64 or aarch64 archive not found in latest release"
+            exit 1
+          fi
+          echo "x86_64_url=$x86_64_url" >> "$GITHUB_OUTPUT"
+          echo "aarch64_url=$aarch64_url" >> "$GITHUB_OUTPUT"
+
+      - name: Decide whether to update
+        id: check
+        run: |
+          set -euo pipefail
+          # Filenames look like mpv-dev-x86_64-20261210-git-afd386480c.7z.
+          # Only the git hash identifies the mpv version; the date changes
+          # daily even when mpv itself did not.
+          rev_of() { sed -E 's/.*-git-([0-9a-f]+)\.7z.*$/\1/'; }
+          new_file=$(basename "${{ steps.release.outputs.x86_64_url }}")
+          new_rev=$(rev_of <<< "$new_file")
+          cur_rev=$(grep -oE 'mpv-dev-x86_64-[0-9]+-git-[0-9a-f]+\.7z' "$CMAKELISTS" | head -n1 | rev_of)
+          mirrored=false
+          grep -q "LIBMPV_URL \"https://github.com/${GITHUB_REPOSITORY}/releases/download/" "$CMAKELISTS" && mirrored=true
+          echo "current: $cur_rev (mirrored: $mirrored), latest: $new_rev"
+
+          # Release tag in this repo, e.g. libmpv-windows-20261210-afd386480c
+          tag="libmpv-windows-$(sed -E 's/^mpv-dev-x86_64-([0-9]+)-git-([0-9a-f]+)\.7z$/\1-\2/' <<< "$new_file")"
+          echo "new_rev=$new_rev" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$new_rev" != "$cur_rev" ] || [ "$mirrored" != "true" ]; then
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download archives
+        if: steps.check.outputs.update == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/libmpv"
+          cd "$RUNNER_TEMP/libmpv"
+          curl -fsSLO "${{ steps.release.outputs.x86_64_url }}"
+          curl -fsSLO "${{ steps.release.outputs.aarch64_url }}"
+          md5sum *.7z
+
+      - name: Mirror archives into a release of this repository
+        if: steps.check.outputs.update == 'true'
+        run: |
+          set -euo pipefail
+          tag="${{ steps.check.outputs.tag }}"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "libmpv Windows ${{ steps.check.outputs.new_rev }}" \
+              --notes "Mirror of shinchiro/mpv-winbuild-cmake: ${{ steps.release.outputs.x86_64_url }} and ${{ steps.release.outputs.aarch64_url }}. Referenced by media_kit_libs_windows_video; do not delete." \
+              --latest=false
+          fi
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP"/libmpv/*.7z
+
+      - name: Update CMakeLists.txt
+        if: steps.check.outputs.update == 'true'
+        run: |
+          set -euo pipefail
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.check.outputs.tag }}"
+          update() {
+            local arch="$1" file url md5
+            file=$(basename "$(ls "$RUNNER_TEMP"/libmpv/mpv-dev-"$arch"-*.7z)")
+            url="$base/$file"
+            md5=$(md5sum "$RUNNER_TEMP/libmpv/$file" | awk '{print $1}')
+            # Mirror must serve the exact same bytes before we point at it.
+            [ "$(curl -fsSL "$url" | md5sum | awk '{print $1}')" = "$md5" ] || {
+              echo "::error::mirrored $file does not match"; exit 1; }
+            # Replace whole lines so a broken line can never survive.
+            sed -i -E \
+              -e "s|^([[:space:]]*)set\(LIBMPV \"mpv-dev-${arch}-.*$|\1set(LIBMPV \"${file}\")|" \
+              -e "s|^([[:space:]]*)set\(LIBMPV_URL \"[^\"]*/mpv-dev-${arch}-.*$|\1set(LIBMPV_URL \"${url}\")|" \
+              "$CMAKELISTS"
+            # The MD5 line directly follows the URL line of the same arch.
+            sed -i -E "/set\(LIBMPV_URL \"[^\"]*\/mpv-dev-${arch}-/{n;s|^([[:space:]]*)set\(LIBMPV_MD5 .*$|\1set(LIBMPV_MD5 \"${md5}\")|;}" "$CMAKELISTS"
+          }
+          update x86_64
+          update aarch64
+
+          # Sanity check: three quoted LIBMPV values per arch, nothing broken.
+          [ "$(grep -cE '^[[:space:]]*set\(LIBMPV(_URL|_MD5)? "[^"]+"\)$' "$CMAKELISTS")" -eq 6 ] || {
+            echo "::error::CMakeLists.txt does not look right after the update"; git diff; exit 1; }
+          git diff
+
+      - name: Commit to main
+        if: steps.check.outputs.update == 'true'
+        run: |
+          set -euo pipefail
+          git diff --quiet -- "$CMAKELISTS" && { echo "nothing to commit"; exit 0; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CMAKELISTS"
+          git commit -m "build(windows): update libmpv to ${{ steps.check.outputs.new_rev }}" \
+                     -m "Source: ${{ steps.release.outputs.x86_64_url }}" \
+                     -m "Mirrored to release ${{ steps.check.outputs.tag }}."
+          git push
